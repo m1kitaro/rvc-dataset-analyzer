@@ -49,6 +49,75 @@ def build_figure(df: pd.DataFrame, colors: dict[str, str] | None = None) -> go.F
     return fig
 
 
+def build_mode_b_figure(
+    df: pd.DataFrame,
+    *,
+    top_n: int = 20,
+    current_color: str = "#1f77b4",
+    top_color: str = "#e377c2",
+    other_color: str = "#cccccc",
+) -> go.Figure:
+    """モードB: 学習セット / 上位候補 / その他を色分けした散布図。"""
+    fig = go.Figure()
+    role_order = [
+        ("other", "その他", other_color, 0.25, 4),
+        ("current", "現学習セット", current_color, 0.85, 7),
+        ("top", "追加候補(上位)", top_color, 0.95, 9),
+    ]
+    for role, label, color, opacity, size in role_order:
+        sub = df[df["role"] == role]
+        if sub.empty:
+            continue
+        if role == "top":
+            sub = sub.sort_values("score", ascending=False).head(top_n)
+        hover = []
+        for _, r in sub.iterrows():
+            text = _hover_text(r)
+            if role == "top" and pd.notna(r.get("score")):
+                text += f"<br>スコア: {r['score']:.3f}"
+            hover.append(text)
+        fig.add_trace(go.Scattergl(
+            x=sub["x"], y=sub["y"],
+            mode="markers",
+            name=label,
+            marker=dict(size=size, opacity=opacity, color=color),
+            text=hover,
+            customdata=sub["feature_path"].tolist(),
+            hovertemplate="%{text}<extra></extra>",
+        ))
+    fig.update_layout(
+        title="RVC データセット地図 — モードB(学習セット + 追加候補)",
+        xaxis_title="UMAP-1", yaxis_title="UMAP-2",
+        dragmode="select",
+        legend=dict(title="区分"),
+        height=720, margin=dict(l=40, r=40, t=60, b=40),
+        template="plotly_white",
+    )
+    return fig
+
+
+def write_mode_b_html(
+    df: pd.DataFrame,
+    out_path: str,
+    *,
+    top_n: int = 20,
+    current_color: str = "#1f77b4",
+    top_color: str = "#e377c2",
+    other_color: str = "#cccccc",
+):
+    fig = build_mode_b_figure(
+        df, top_n=top_n,
+        current_color=current_color,
+        top_color=top_color,
+        other_color=other_color,
+    )
+    html = fig.to_html(include_plotlyjs="cdn", full_html=True, div_id="map")
+    html = html.replace("</body>", _SELECT_JS + "\n</body>")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return out_path
+
+
 # 選択した点の feature_path をテキスト欄に出すための後付け JS。
 _SELECT_JS = """
 <div style="margin:12px 0;font-family:sans-serif">
