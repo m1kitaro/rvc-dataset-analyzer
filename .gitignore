@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 合成データ(動作確認用に生成される。コミット不要)
+.synthetic_test/
+
+# 生成物・キャッシュ(自分のデータで作るもの)
+map.html
+map.parquet
+map.vectors.npy
+map.scaler.npz
+candidates.csv
+map_modeB.html
+
+# example_map.html はデモとして意図的にコミットする(無視しない)
+!example_map.html
