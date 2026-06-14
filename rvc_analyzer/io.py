@@ -29,6 +29,37 @@ DEFAULT_F0_DIR = "2b_f0nsf"
 DEFAULT_WAV_DIR = "1_16k_wavs"
 
 
+def canonical_stem(filename: str) -> str:
+    """ファイル名 → 突き合わせ用の正規化 stem。
+
+    rvc-webui は modality 間で命名が微妙に違う:
+      feature `0_0.npy`        -> 0_0
+      f0      `0_0.wav.npy`    -> 0_0   (.wav が余分に挟まる)
+      wav     `0_0.wav`        -> 0_0
+    末尾の .npy / .wav を順に剥がして共通キーにする。
+    """
+    n = filename
+    for suf in (".npy", ".wav"):
+        if n.endswith(suf):
+            n = n[: -len(suf)]
+    return n
+
+
+def _index_dir(base: Path, pattern: str) -> dict[str, Path]:
+    """base 以下を **再帰的に** 探して {正規化stem: 実パス} を返す。
+
+    実データは `3_feature256/00000/0_0.npy` のように話者IDフォルダが一段挟まるため
+    直下 glob では見つからない。rglob で吸収する(直下フラット構成にも対応)。
+    """
+    out: dict[str, Path] = {}
+    if not base.is_dir():
+        return out
+    for p in base.rglob(pattern):
+        if p.is_file():
+            out.setdefault(canonical_stem(p.name), p)
+    return out
+
+
 @dataclass
 class DatasetSpec:
     """可視化上で「一色」として扱う 1 データセット(例: 今の学習1時間 / 別の配信1時間 / コーパス)。"""
@@ -38,18 +69,27 @@ class DatasetSpec:
     feature_dir: str = DEFAULT_FEATURE_DIR
     f0_dir: str = DEFAULT_F0_DIR
     wav_dir: str = DEFAULT_WAV_DIR
-    # このデータセットに含めるファイル名(basename, 拡張子なし)を限定したい時に使う。
-    # 例: experiment 全体ではなく「今の学習セットに実際に使っている分」だけを対象にする。
+    # このデータセットに含めるファイル名(正規化stem)を限定したい時に使う。
     include: list[str] | None = None
 
-    def feature_path(self, stem: str) -> Path:
-        return Path(self.exp_dir) / self.feature_dir / f"{stem}.npy"
+    def _ensure_maps(self) -> dict[str, dict[str, Path]]:
+        if getattr(self, "_maps", None) is None:
+            base = Path(self.exp_dir)
+            self._maps = {
+                "feat": _index_dir(base / self.feature_dir, "*.npy"),
+                "f0": _index_dir(base / self.f0_dir, "*.npy"),
+                "wav": _index_dir(base / self.wav_dir, "*.wav"),
+            }
+        return self._maps
 
-    def f0_path(self, stem: str) -> Path:
-        return Path(self.exp_dir) / self.f0_dir / f"{stem}.npy"
+    def feature_path(self, stem: str) -> Path | None:
+        return self._ensure_maps()["feat"].get(stem)
 
-    def wav_path(self, stem: str) -> Path:
-        return Path(self.exp_dir) / self.wav_dir / f"{stem}.wav"
+    def f0_path(self, stem: str) -> Path | None:
+        return self._ensure_maps()["f0"].get(stem)
+
+    def wav_path(self, stem: str) -> Path | None:
+        return self._ensure_maps()["wav"].get(stem)
 
 
 @dataclass
@@ -65,7 +105,7 @@ class Segment:
 
 
 def list_stems(spec: DatasetSpec) -> list[str]:
-    """feature と f0 が両方そろっている basename を列挙する。"""
+    """feature と f0 が両方そろっている正規化 stem を列挙する。"""
     feat_dir = Path(spec.exp_dir) / spec.feature_dir
     f0_dir = Path(spec.exp_dir) / spec.f0_dir
     if not feat_dir.is_dir():
@@ -73,14 +113,16 @@ def list_stems(spec: DatasetSpec) -> list[str]:
     if not f0_dir.is_dir():
         raise FileNotFoundError(f"f0 ディレクトリが無い: {f0_dir}")
 
-    feat_stems = {p.stem for p in feat_dir.glob("*.npy")}
-    f0_stems = {p.stem for p in f0_dir.glob("*.npy")}
+    maps = spec._ensure_maps()
+    feat_stems = set(maps["feat"])
+    f0_stems = set(maps["f0"])
+    if not feat_stems:
+        print(f"[{spec.name}] feature(.npy)が0件。{feat_dir} の中身を確認")
     stems = sorted(feat_stems & f0_stems)
 
     missing = feat_stems ^ f0_stems
     if missing:
-        # 致命的ではないが、片方しか無いセグメントがあると気づけるよう知らせる。
-        print(f"[{spec.name}] feature/f0 の片方しか無い basename を {len(missing)} 件スキップ")
+        print(f"[{spec.name}] feature/f0 の片方しか無い stem を {len(missing)} 件スキップ")
 
     if spec.include is not None:
         want = set(spec.include)
@@ -89,14 +131,18 @@ def list_stems(spec: DatasetSpec) -> list[str]:
 
 
 def load_segment(spec: DatasetSpec, stem: str, *, with_wav: bool = True) -> Segment:
-    feature = np.load(spec.feature_path(stem))
-    f0 = np.load(spec.f0_path(stem)).astype(np.float64).reshape(-1)
+    fp = spec.feature_path(stem)
+    f0p = spec.f0_path(stem)
+    if fp is None or f0p is None:
+        raise FileNotFoundError(f"feature/f0 のパスが解決できない: {stem}")
+    feature = np.load(fp)
+    f0 = np.load(f0p).astype(np.float64).reshape(-1)
 
     wav = None
     sr = 16000
     if with_wav:
         wp = spec.wav_path(stem)
-        if wp.is_file():
+        if wp is not None and wp.is_file():
             data, sr = sf.read(str(wp), dtype="float32", always_2d=False)
             if data.ndim > 1:
                 data = data.mean(axis=1)
