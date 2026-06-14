@@ -5,12 +5,18 @@ from .embed import (
     embed, EmbedResult, WeightConfig, ScalerParams,
     preprocess_vectors, save_scaler, load_scaler, apply_scaler,
 )
-from .viz import write_html, build_figure, write_mode_b_html, build_mode_b_figure
+from .viz import (
+    write_html, build_figure,
+    write_mode_b_html, build_mode_b_figure,
+    write_excitement_html, build_excitement_figure,
+)
 
 __all__ = [
     "DatasetSpec", "Segment", "list_stems", "load_segment", "iter_segments",
     "aggregate", "AggregatedSegment", "feature_blocks", "column_names",
     "embed", "EmbedResult", "WeightConfig", "ScalerParams",
     "preprocess_vectors", "save_scaler", "load_scaler", "apply_scaler",
-    "write_html", "build_figure", "write_mode_b_html", "build_mode_b_figure",
+    "write_html", "build_figure",
+    "write_mode_b_html", "build_mode_b_figure",
+    "write_excitement_html", "build_excitement_figure",
 ]

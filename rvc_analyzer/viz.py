@@ -18,8 +18,8 @@ def _hover_text(row) -> str:
     m = row["meta"]
     parts = [f"<b>{row['stem']}</b> ({row['dataset']})"]
     parts.append(f"長さ: {m.get('duration_sec','?')}s")
-    if m.get("median_semitone") is not None:
-        parts.append(f"f0中央: {m['median_semitone']} / レンジ: {m.get('range_semitone','?')}")
+    if m.get("f0_median_semitone") is not None:
+        parts.append(f"f0中央: {m['f0_median_semitone']} / レンジ: {m.get('f0_range_semitone','?')}")
     if m.get("vol_p95_db") is not None:
         parts.append(f"音量p95: {m['vol_p95_db']}dB / レンジ: {m.get('vol_range_db','?')}")
     return "<br>".join(parts)
@@ -94,6 +94,67 @@ def build_mode_b_figure(
         template="plotly_white",
     )
     return fig
+
+
+def build_excitement_figure(
+    df: pd.DataFrame,
+    *,
+    top_n: int = 200,
+    top_color: str = "#d62728",
+    other_color: str = "#cccccc",
+) -> go.Figure:
+    """興奮モード: 上位候補 / その他を色分けした散布図。"""
+    fig = go.Figure()
+    role_order = [
+        ("other", "その他", other_color, 0.2, 4),
+        ("top", "興奮候補(上位)", top_color, 0.9, 8),
+    ]
+    for role, label, color, opacity, size in role_order:
+        sub = df[df["role"] == role]
+        if sub.empty:
+            continue
+        if role == "top":
+            sub = sub.sort_values("score", ascending=False).head(top_n)
+        hover = []
+        for _, r in sub.iterrows():
+            text = _hover_text(r)
+            if role == "top" and pd.notna(r.get("score")):
+                text += f"<br>興奮スコア: {r['score']:.3f}"
+            hover.append(text)
+        fig.add_trace(go.Scattergl(
+            x=sub["x"], y=sub["y"],
+            mode="markers",
+            name=label,
+            marker=dict(size=size, opacity=opacity, color=color),
+            text=hover,
+            customdata=sub["feature_path"].tolist(),
+            hovertemplate="%{text}<extra></extra>",
+        ))
+    fig.update_layout(
+        title="RVC データセット地図 — 興奮モード(f0 ベース)",
+        xaxis_title="UMAP-1", yaxis_title="UMAP-2",
+        dragmode="select",
+        legend=dict(title="区分"),
+        height=720, margin=dict(l=40, r=40, t=60, b=40),
+        template="plotly_white",
+    )
+    return fig
+
+
+def write_excitement_html(
+    df: pd.DataFrame,
+    out_path: str,
+    *,
+    top_n: int = 200,
+    top_color: str = "#d62728",
+    other_color: str = "#cccccc",
+):
+    fig = build_excitement_figure(df, top_n=top_n, top_color=top_color, other_color=other_color)
+    html = fig.to_html(include_plotlyjs="cdn", full_html=True, div_id="map")
+    html = html.replace("</body>", _SELECT_JS + "\n</body>")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return out_path
 
 
 def write_mode_b_html(
