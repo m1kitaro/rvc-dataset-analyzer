@@ -34,7 +34,8 @@ from scipy.spatial.distance import cdist
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rvc_analyzer import (  # noqa: E402
-    load_scaler, apply_scaler, write_mode_b_html, write_excitement_html,
+    load_scaler, apply_scaler,
+    write_mode_b_html, write_excitement_html, write_quality_html,
 )
 
 
@@ -117,6 +118,157 @@ def assign_roles(
     roles[out["stem"].isin(top_stems) & ~is_current.to_numpy()] = "top"
     out["role"] = roles
     return out
+
+
+def _segment_id_from_feature_path(feature_path: str) -> str:
+    """feature_path から meta.json キー形式の segment_id を復元する。
+
+    rvc-webui の meta キー: 3_feature256 より下のパス + 拡張子除去。
+    例: .../3_feature256/00000/2267_0.npy  -> 00000/2267_0
+    """
+    p = feature_path.replace("\\", "/")
+    marker = "3_feature256/"
+    idx = p.rfind(marker)
+    if idx >= 0:
+        rel = p[idx + len(marker):]
+    else:
+        # フラット構成(合成データ等)は stem のみ
+        rel = Path(feature_path).stem
+    if rel.endswith(".npy"):
+        rel = rel[:-4]
+    return rel
+
+
+def _zscore_finite(arr: np.ndarray) -> np.ndarray:
+    """NaN除外で統計を取り z 標準化。NaN はそのまま残す。"""
+    m = np.nanmean(arr)
+    s = np.nanstd(arr)
+    if s < 1e-8:
+        s = 1.0
+    return (arr - m) / s
+
+
+def quality_scores(
+    df: pd.DataFrame,
+    Xw: np.ndarray,
+    *,
+    k: int = 10,
+    w1: float = 1.0,
+    w2: float = 1.0,
+    w3: float = 0.5,
+    w4: float = 1.0,
+    w5: float = 0.7,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """壊れリスクスコア。
+
+    risk = w1*z(f0_delta) + w2*z(-voiced_ratio) + w3*z(|f0_median-中央|)
+         + w4*z(knn_dist_within_category) + w5*z(-duration)
+
+    05ひそひそ対策: hubert孤立度(w4)はカテゴリ内 k近傍距離を使う。
+    Returns: (risk, f0_nan_mask, knn_dist)
+    """
+    n = len(df)
+
+    def _meta_col(key: str) -> np.ndarray:
+        return np.array([
+            (r["meta"].get(key) if isinstance(r["meta"], dict) else None)
+            for _, r in df.iterrows()
+        ], dtype=float)
+
+    f0_delta = _meta_col("f0_delta_abs_mean")
+    f0_voiced = _meta_col("f0_voiced_ratio")
+    f0_median = _meta_col("f0_median_semitone")
+    duration = df["duration_sec"].to_numpy(dtype=float)
+
+    # f0_nan: f0統計が全部欠損(ほぼ無声セグメント等)
+    f0_nan = np.isnan(f0_delta) & np.isnan(f0_median)
+
+    median_all = np.nanmedian(f0_median)
+    f0_extreme = np.abs(f0_median - median_all)
+
+    # カテゴリ内 knn 距離(05ひそひそ対策)
+    knn_dist = np.full(n, np.nan)
+    datasets = df["dataset"].to_numpy()
+    for cat in np.unique(datasets):
+        cat_idx = np.where(datasets == cat)[0]
+        if len(cat_idx) < 2:
+            knn_dist[cat_idx] = 0.0
+            continue
+        k_eff = min(k, len(cat_idx) - 1)
+        d = cdist(Xw[cat_idx], Xw[cat_idx])
+        np.fill_diagonal(d, np.inf)
+        knn_dist[cat_idx] = np.partition(d, k_eff - 1, axis=1)[:, :k_eff].mean(axis=1)
+
+    z1 = _zscore_finite(f0_delta)
+    z2 = _zscore_finite(-f0_voiced)
+    z3 = _zscore_finite(f0_extreme)
+    z4 = _zscore_finite(knn_dist)
+    z5 = _zscore_finite(-duration)
+
+    risk = w1 * z1 + w2 * z2 + w3 * z3 + w4 * z4 + w5 * z5
+    # f0_nan 行は risk を NaN にして別グループとして CSV 先頭に出す
+    risk[f0_nan] = np.nan
+    return risk, f0_nan, knn_dist
+
+
+def assign_quality_roles(
+    df: pd.DataFrame,
+    risk: np.ndarray,
+    f0_nan: np.ndarray,
+    *,
+    top_n: int,
+) -> pd.DataFrame:
+    out = df.copy()
+    out["score"] = risk
+    out["f0_nan"] = f0_nan
+    # f0_nan 行 + 高リスク順で top_n を決定
+    nan_idx = np.where(f0_nan)[0]
+    scored_idx = np.where(~f0_nan & ~np.isnan(risk))[0]
+    scored_by_risk = scored_idx[np.argsort(-risk[scored_idx])]
+    top_idx = np.concatenate([nan_idx, scored_by_risk])[:top_n]
+    top_stems = set(out.iloc[top_idx]["stem"])
+    roles = np.where(out["stem"].isin(top_stems), "top", "other")
+    out["role"] = roles
+    return out
+
+
+def quality_table(
+    df: pd.DataFrame,
+    risk: np.ndarray,
+    f0_nan: np.ndarray,
+    knn_dist: np.ndarray,
+) -> pd.DataFrame:
+    rows_nan = []
+    rows_scored = []
+    for i, (_, r) in enumerate(df.iterrows()):
+        m = r["meta"] if isinstance(r["meta"], dict) else {}
+        entry = {
+            "risk_score": np.nan if np.isnan(risk[i]) else round(float(risk[i]), 4),
+            "f0_nan": bool(f0_nan[i]),
+            "dataset": r["dataset"],
+            "segment_id": _segment_id_from_feature_path(r["feature_path"]),
+            "feature_path": r["feature_path"],
+            "f0_delta_abs_mean": m.get("f0_delta_abs_mean"),
+            "f0_voiced_ratio": m.get("f0_voiced_ratio"),
+            "f0_median_semitone": m.get("f0_median_semitone"),
+            "duration_sec": r.get("duration_sec"),
+            "knn_dist": None if np.isnan(knn_dist[i]) else round(float(knn_dist[i]), 4),
+            "x": r["x"],
+            "y": r["y"],
+        }
+        if f0_nan[i]:
+            rows_nan.append(entry)
+        else:
+            rows_scored.append(entry)
+
+    rows_scored.sort(key=lambda x: -(x["risk_score"] if x["risk_score"] is not None and not (isinstance(x["risk_score"], float) and np.isnan(x["risk_score"])) else -1e18))
+    all_rows = rows_nan + rows_scored
+    cols = ["rank", "risk_score", "f0_nan", "dataset", "segment_id", "feature_path",
+            "f0_delta_abs_mean", "f0_voiced_ratio", "f0_median_semitone",
+            "duration_sec", "knn_dist", "x", "y"]
+    for rank, row in enumerate(all_rows, start=1):
+        row["rank"] = rank
+    return pd.DataFrame(all_rows)[cols]
 
 
 def excitement_scores(
@@ -242,8 +394,8 @@ def candidates_table(df: pd.DataFrame, *, is_current: pd.Series) -> pd.DataFrame
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cache", help="map.parquet (vectors/scaler は同名ベース)")
-    ap.add_argument("--mode", default="novelty", choices=["novelty", "excitement"],
-                    help="novelty(既定): 学習セットで薄い領域 / excitement: f0 興奮スコア")
+    ap.add_argument("--mode", default="novelty", choices=["novelty", "excitement", "quality"],
+                    help="novelty(既定): 薄い領域 / excitement: f0興奮 / quality: 壊れリスク")
     # novelty モード用
     ap.add_argument("--current", action="append", default=[],
                     help="[novelty] 現学習データセット名(複数指定可)")
@@ -255,15 +407,23 @@ def main():
                     help="[novelty] 距離・局所密度の k 近傍")
     ap.add_argument("--out-html", default=None)
     ap.add_argument("--out-csv", default=None)
-    # excitement モード用
+    # excitement / quality 共通
     ap.add_argument("--top", type=int, default=200,
-                    help="[excitement] 出力する上位件数")
+                    help="[excitement/quality] 出力する上位件数")
+    # excitement モード用
     ap.add_argument("--weight-range", type=float, default=0.7,
                     help="[excitement] f0レンジの重み(既定 0.7)")
     ap.add_argument("--weight-height", type=float, default=0.3,
                     help="[excitement] f0高さの重み(既定 0.3)")
     ap.add_argument("--knn", type=int, default=15,
                     help="[excitement] density_weight の近傍数")
+    # quality モード用
+    ap.add_argument("--w1", type=float, default=1.0, help="[quality] f0_delta 重み")
+    ap.add_argument("--w2", type=float, default=1.0, help="[quality] -voiced_ratio 重み")
+    ap.add_argument("--w3", type=float, default=0.5, help="[quality] f0極端 重み")
+    ap.add_argument("--w4", type=float, default=1.0, help="[quality] カテゴリ内孤立 重み")
+    ap.add_argument("--w5", type=float, default=0.7, help="[quality] -duration 重み")
+    ap.add_argument("--qk", type=int, default=10, help="[quality] カテゴリ内 knn 近傍数")
     args = ap.parse_args()
 
     df, X = load_cache(args.cache)
@@ -271,7 +431,36 @@ def main():
     Xw = apply_scaler(X, scaler)
     cache_base = Path(args.cache)
 
-    if args.mode == "excitement":
+    if args.mode == "quality":
+        risk, f0_nan, knn_dist = quality_scores(
+            df, Xw,
+            k=args.qk,
+            w1=args.w1, w2=args.w2, w3=args.w3, w4=args.w4, w5=args.w5,
+        )
+        n_f0nan = int(f0_nan.sum())
+        n_scored = int((~f0_nan & ~np.isnan(risk)).sum())
+        print(f"スコア済み: {n_scored} / {len(df)} セグメント (f0_nan: {n_f0nan} 件)")
+
+        df = assign_quality_roles(df, risk, f0_nan, top_n=args.top)
+
+        out_csv = args.out_csv or str(cache_base.with_name("quality_flags.csv"))
+        out_html = args.out_html or str(cache_base.with_name("map_quality.html"))
+
+        csv_df = quality_table(df, risk, f0_nan, knn_dist)
+        csv_df.to_csv(out_csv, index=False, encoding="utf-8-sig")
+        print(f"品質フラグ: {out_csv} ({len(csv_df)} 件)")
+
+        write_quality_html(df, out_html, top_n=args.top)
+        print(f"地図(quality): {out_html}")
+
+        if len(csv_df):
+            top = csv_df.iloc[0]
+            if top["f0_nan"]:
+                print(f"最高リスク(f0_nan): {top['segment_id']} ({top['dataset']})")
+            else:
+                print(f"最高リスクスコア: {top['segment_id']} ({top['dataset']}) score={top['risk_score']}")
+
+    elif args.mode == "excitement":
         scores, valid = excitement_scores(
             df, Xw,
             knn=args.knn,
@@ -302,7 +491,7 @@ def main():
                 f"range={top['f0_range_semitone']} median={top['f0_median_semitone']}"
             )
 
-    else:  # novelty
+    else:  # novelty (default)
         stems = []
         if args.stems:
             stems = [

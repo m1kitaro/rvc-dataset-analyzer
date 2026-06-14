@@ -96,6 +96,71 @@ def build_mode_b_figure(
     return fig
 
 
+def build_quality_figure(
+    df: pd.DataFrame,
+    *,
+    top_n: int = 50,
+    risk_color: str = "#d62728",
+    other_color: str = "#cccccc",
+) -> go.Figure:
+    """品質スクリーニングモード: 高リスク候補 / その他を色分けした散布図。"""
+    fig = go.Figure()
+    role_order = [
+        ("other", "その他", other_color, 0.2, 4),
+        ("top", "高リスク候補", risk_color, 0.9, 8),
+    ]
+    for role, label, color, opacity, size in role_order:
+        sub = df[df["role"] == role]
+        if sub.empty:
+            continue
+        if role == "top":
+            sub = sub.sort_values("score", ascending=False, na_position="first").head(top_n)
+        hover = []
+        for _, r in sub.iterrows():
+            text = _hover_text(r)
+            if role == "top":
+                f0_nan = r.get("f0_nan", False)
+                if f0_nan:
+                    text += "<br><b>⚠ f0 NaN(f0抽出失敗)</b>"
+                elif pd.notna(r.get("score")):
+                    text += f"<br>リスクスコア: {r['score']:.3f}"
+            hover.append(text)
+        fig.add_trace(go.Scattergl(
+            x=sub["x"], y=sub["y"],
+            mode="markers",
+            name=label,
+            marker=dict(size=size, opacity=opacity, color=color),
+            text=hover,
+            customdata=sub["feature_path"].tolist(),
+            hovertemplate="%{text}<extra></extra>",
+        ))
+    fig.update_layout(
+        title="RVC データセット地図 — 品質スクリーニング(高リスク候補)",
+        xaxis_title="UMAP-1", yaxis_title="UMAP-2",
+        dragmode="select",
+        legend=dict(title="区分"),
+        height=720, margin=dict(l=40, r=40, t=60, b=40),
+        template="plotly_white",
+    )
+    return fig
+
+
+def write_quality_html(
+    df: pd.DataFrame,
+    out_path: str,
+    *,
+    top_n: int = 50,
+    risk_color: str = "#d62728",
+    other_color: str = "#cccccc",
+):
+    fig = build_quality_figure(df, top_n=top_n, risk_color=risk_color, other_color=other_color)
+    html = fig.to_html(include_plotlyjs="cdn", full_html=True, div_id="map")
+    html = html.replace("</body>", _SELECT_JS + "\n</body>")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return out_path
+
+
 def build_excitement_figure(
     df: pd.DataFrame,
     *,

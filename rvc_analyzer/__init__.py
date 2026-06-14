@@ -9,6 +9,7 @@ from .viz import (
     write_html, build_figure,
     write_mode_b_html, build_mode_b_figure,
     write_excitement_html, build_excitement_figure,
+    write_quality_html, build_quality_figure,
 )
 
 __all__ = [
@@ -19,4 +20,5 @@ __all__ = [
     "write_html", "build_figure",
     "write_mode_b_html", "build_mode_b_figure",
     "write_excitement_html", "build_excitement_figure",
+    "write_quality_html", "build_quality_figure",
 ]
