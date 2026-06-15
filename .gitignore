@@ -9,12 +9,21 @@ venv/
 .synthetic_test/
 
 # 生成物・キャッシュ(自分のデータで作るもの)
-map.html
-map.parquet
-map.vectors.npy
-map.scaler.npz
-candidates.csv
-map_modeB.html
-
-# example_map.html はデモとして意図的にコミットする(無視しない)
+*.html
+*.parquet
+*.npy
+*.npz
+*.csv
+# ただし example_map.html はデモとして意図的にコミットする
 !example_map.html
+
+# 作業指示書(ローカル運用ドキュメント)
+INSTRUCT_*.md
+
+# 実データ関連スクリプト(ローカル専用)
+audition.py
+audition_list.txt
+diag.py
+make_exclude.py
+exclude.txt
+datasets.json
